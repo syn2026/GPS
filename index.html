@@ -1,36 +1,11 @@
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Extraction Position</title>
-
-    <link rel="stylesheet" href="style.css" />
-    <link
-      rel="stylesheet"
-      href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
-    />
-  </head>
-
-  <body>
-    <div class="card">
-      <h1>Upload JSON FILES</h1>
-
-      <label>IDE NET file</label>
-      <input type="file" id="ideInput" accept=".json" />
-
-      <label>DATA FIRST file</label>
-      <input type="file" id="dataFirstInput" accept=".json" />
-
-      <label>POI file</label>
-      <input type="file" id="poiInput" accept=".json" />
-
-      <button id="processBtn">
-        Process
-      </button>
-    </div>
-<script src="script.js"></script>
-    <script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
-    <script type="module" src="script.js"></script>
-  </body>
-</html>
+const GEOAPIFY_API_KEY = "4127fb8b9c3e418b8693ea38fdb4578b";
+const MAX_DELAY_MS=60*60*1000;
+const ideInput=document.getElementById('ideInput'),dataFirstInput=document.getElementById('dataFirstInput'),poiInput=document.getElementById('poiInput'),processBtn=document.getElementById('processBtn');
+let POIS=[];
+function parseDate(v){if(typeof v!=='string'||!v.trim())return null;const d=new Date(v.trim().replace(' ','T'));return Number.isNaN(d.getTime())?null:d;}
+function isPointInPolygon(lat,lon,points){let inside=false;for(let i=0,j=points.length-1;i<points.length;j=i++){const [xi,yi]=points[i],[xj,yj]=points[j];if((yi>lat)!==(yj>lat)&&lon<((xj-xi)*(lat-yi))/((yj-yi)||1e-7)+xi)inside=!inside;}return inside;}
+async function reverseGeocode(lat,lon){try{const r=await fetch(`https://api.geoapify.com/v1/geocode/reverse?lat=${lat}&lon=${lon}&lang=fr&apiKey=${GEOAPIFY_API_KEY}`);if(!r.ok)return null;const p=(await r.json())?.features?.[0]?.properties;return p?.city||p?.county||p?.state||p?.formatted||null;}catch(e){console.warn('Geocoding',e);return null;}}
+async function processVehicle(f){const lat=Number(f.position?.LAT??f.latitude),lon=Number(f.position?.LON??f.longitude),dateRaw=f.position?.date??f.date_dernier_signal;const row={Matricule:f.gps_alias??f.matricule??f.thing_matricule??'N/A',Agence:f.car_group??f.groupe_vehicule?.[0]?.thing_group_designation??f.groupes?.map(g=>g.groupe_designation).join(', ')??'N/A',Latitude:lat,Longitude:lon,Dernier_Date:dateRaw??null,Location:null,GPS_Status:'GPS actif'};if(!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180){row.GPS_Status='Coordonnées GPS invalides';return row;}const d=parseDate(dateRaw);if(!d){row.GPS_Status='Date GPS invalide';return row;}if(Date.now()-d.getTime()>MAX_DELAY_MS){row.GPS_Status='GPS non actualisé';return row;}const poi=POIS.find(p=>Array.isArray(p.points)&&p.points.length>=3&&isPointInPolygon(lat,lon,p.points));if(poi){row.GPS_Status='GPS actif (dans POI)';row.Location=[poi.name,poi.commune,poi.wilaya].filter(Boolean).join(', ');}else{row.GPS_Status='GPS actif (hors POI)';row.Location=await reverseGeocode(lat,lon);}return row;}
+function publish(rows){if(!window.opener||window.opener.closed)return;const positions=rows.filter(r=>r.Matricule&&r.Matricule!=='N/A'&&Number.isFinite(r.Latitude)&&Number.isFinite(r.Longitude)&&parseDate(r.Dernier_Date)).map(r=>({matricule:String(r.Matricule),agence:String(r.Agence),latitude:r.Latitude,longitude:r.Longitude,gps_date:parseDate(r.Dernier_Date).toISOString()}));if(positions.length)window.opener.postMessage({type:'SYN2026_GPS_EXCEL_POSITIONS',positions},'*');}
+window.addEventListener('message',e=>{if(e.source!==window.opener||e.data?.type!=='PILOTAGE_GPS_ACK')return;console[e.data.ok?'info':'error']('Réponse Pilotage:',e.data);});
+processBtn.addEventListener('click',async()=>{if(!ideInput.files?.[0]||!dataFirstInput.files?.[0]||!poiInput.files?.[0]){alert('Sélectionnez les trois fichiers JSON.');return;}processBtn.disabled=true;processBtn.textContent='Traitement...';try{const ide=JSON.parse(await ideInput.files[0].text()),df=JSON.parse(await dataFirstInput.files[0].text());POIS=JSON.parse(await poiInput.files[0].text());const fleet=[...(ide?.fleet||[]),...(df?.data||[])];if(!fleet.length)throw Error('Aucun véhicule dans les fichiers');const rows=[];for(const f of fleet){try{rows.push(await processVehicle(f));}catch(e){console.error('Véhicule ignoré',e);}}const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows),'FleetGPS');XLSX.writeFile(wb,'fleetGPS.xlsx');publish(rows);alert('Excel généré. Transmission envoyée si Pilotage a ouvert cette fenêtre.');}catch(e){console.error(e);alert('Erreur : '+e.message);}finally{processBtn.disabled=false;processBtn.textContent='Process';}});
